@@ -113,6 +113,79 @@ void tanh_forward(const std::vector<float>& H, std::vector<float>& A) {
     }
 }
 
+// Proposition : MatMulSimd en ordre i-k-j (accès B contigus, aucune lecture d'une colonne de B)
+void MatMulSimd(const std::vector<float>& A, const std::vector<float>& B,
+                std::vector<float>& C, int M, int K, int N)
+{
+    C.assign((size_t)M * N, 0.f);
+     #pragma omp parallel for schedule(static) 
+    for (int i = 0; i < M; ++i) {
+        float* c = &C[(size_t)i * N];                 // ligne i de C
+        for (int k = 0; k < K; ++k) {
+            __m256 a = _mm256_set1_ps(A[(size_t)i * K + k]);   // A[i][k] copié sur les 8 voies
+            const float* b = &B[(size_t)k * N];       // ligne k de B : contiguë en mémoire
+            int j = 0;
+            for (; j + 8 <= N; j += 8)                // 8 colonnes de C d'un coup
+                _mm256_storeu_ps(c + j, _mm256_fmadd_ps(a, _mm256_loadu_ps(b + j), _mm256_loadu_ps(c + j)));
+            for (; j < N; ++j)                        // reste (N non multiple de 8)
+                c[j] += A[(size_t)i * K + k] * b[j];
+        }
+    }
+}
+
+// C (Kdim x Ndim) = Aᵀ · B    avec A : M x Kdim , B : M x Ndim   (sert à grad_weight = inputᵀ · grad_output)
+// Même principe i-k-j que MatMulSimd : B et C sont lus ligne par ligne, toujours de façon contiguë.
+// C (Kdim x Ndim) = Aᵀ · B    avec A : M x Kdim , B : M x Ndim   (sert à grad_weight = inputᵀ · grad_output)
+// Parallélisé sur k : chaque thread possède des LIGNES ENTIÈRES de C -> aucune écriture partagée.
+void MatMulTNSimd(const std::vector<float>& A, const std::vector<float>& B,
+                  std::vector<float>& C, int M, int Kdim, int Ndim)
+{
+    C.assign((size_t)Kdim * Ndim, 0.f);
+    #pragma omp parallel for schedule(static)
+    for (int k = 0; k < Kdim; ++k) {
+        float* c = &C[(size_t)k * Ndim];           // ligne k de C, écrite par UN seul thread
+        for (int i = 0; i < M; ++i) {
+            float av = A[(size_t)i * Kdim + k];    // A[i][k]
+            __m256 a = _mm256_set1_ps(av);         // copié sur les 8 voies
+            const float* b = &B[(size_t)i * Ndim]; // ligne i de B : contiguë
+            int j = 0;
+            for (; j + 8 <= Ndim; j += 8)
+                _mm256_storeu_ps(c + j, _mm256_fmadd_ps(a, _mm256_loadu_ps(b + j), _mm256_loadu_ps(c + j)));
+            for (; j < Ndim; ++j)
+                c[j] += av * b[j];
+        }
+    }
+}
+
+// Somme des 8 floats d'un registre AVX
+static inline float hsum256(__m256 v) {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));  // 8 -> 4
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));                                        // 4 -> 2
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));                                    // 2 -> 1
+    return _mm_cvtss_f32(s);
+}
+
+// C (M x Kdim) = A · Bᵀ    avec A : M x Ndim , B : Kdim x Ndim   (sert à grad_input = grad_output · weightᵀ)
+// Chaque case de C est un produit scalaire entre une ligne de A et une ligne de B : deux lectures contiguës.
+void MatMulNTSimd(const std::vector<float>& A, const std::vector<float>& B,
+                  std::vector<float>& C, int M, int Kdim, int Ndim)
+{
+    C.assign((size_t)M * Kdim, 0.f);
+    #pragma omp parallel for schedule(static) 
+    for (int i = 0; i < M; ++i) {
+        const float* a = &A[(size_t)i * Ndim];
+        for (int k = 0; k < Kdim; ++k) {
+            const float* b = &B[(size_t)k * Ndim];
+            __m256 acc = _mm256_setzero_ps();
+            int j = 0;
+            for (; j + 8 <= Ndim; j += 8)
+                acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + j), _mm256_loadu_ps(b + j), acc);
+            float s = hsum256(acc);
+            for (; j < Ndim; ++j) s += a[j] * b[j];   // reste
+            C[(size_t)i * Kdim + k] = s;
+        }
+    }
+}
 
 void AdamUpdate(
     std::vector<float>& params,
@@ -238,44 +311,29 @@ class Linear {
         }
 
         void forward (const std::vector<float>& X, int b, std::vector<float>& Y) {
-            Y.resize(b * sortie) ;
+            MatMulSimd(X, weight, Y, b, entree, sortie);   // Y (b x sortie) = X (b x entree) · W (entree x sortie)
 
-            for (int i = 0 ; i < b ; i ++) {
-                float*       y = &Y[i * sortie] ;          // la ligne de sortie de la question i
-                const float* x = &X[i * entree] ;          // la ligne d'entrée de la question i
-
-                for (int s = 0 ; s < sortie ; s ++)        // 1. on part des biais
-                    y[s] = biais[s] ;
-
-                for (int e = 0 ; e < entree ; e ++) {      // 2. pour chaque entrée...
-                    float xe = x[e] ;                      //    sa valeur, lue UNE fois
-                    const float* w = &weight[e * sortie] ; //    la ligne de poids de cette entrée
-                    for (int s = 0 ; s < sortie ; s ++)    //    ...on l'ajoute à TOUS les neurones
-                        y[s] += xe * w[s] ;                //    lecture contiguë de w et y
-                }
+            for (int i = 0 ; i < b ; i ++) {                // + biais sur chaque ligne
+                float* y = &Y[(size_t)i * sortie] ;
+                for (int s = 0 ; s < sortie ; s ++)
+                    y[s] += biais[s] ;
             }
             input = X ;
         }
 
-        void Rewind(
-            const std::vector<float>& grad_output,
-            int b
-        ) {
-            grad_weight.assign(weight.size(), 0.0f);
-            grad_biais.assign(biais.size(), 0.0f);
-            grad_input.assign(b * entree, 0.0f);
+        void Rewind(const std::vector<float>& grad_output, int b) {
+            // dW (entree x sortie) = inputᵀ (entree x b) · dY (b x sortie)
+            MatMulTNSimd(input, grad_output, grad_weight, b, entree, sortie);
 
+            // dX (b x entree) = dY (b x sortie) · Wᵀ (sortie x entree)
+            MatMulNTSimd(grad_output, weight, grad_input, b, entree, sortie);
+
+            // db = somme des lignes de dY
+            grad_biais.assign(sortie, 0.f);
             for (int i = 0 ; i < b ; i ++) {
-                for (int s = 0 ; s < sortie ; s ++) {
-                    float grad = grad_output[i * sortie + s] ;
-
-                    for (int e = 0 ; e < entree ; e++) {
-                        grad_weight[e * sortie + s] += input[i * entree + e] * grad;
-                        grad_input[i * entree + e] += grad_output[i * sortie + s] * weight[e * sortie + s];
-                    }
-
-                    grad_biais[s] += grad ; 
-                }
+                const float* g = &grad_output[(size_t)i * sortie] ;
+                for (int s = 0 ; s < sortie ; s ++)
+                    grad_biais[s] += g[s] ;
             }
         }
 
@@ -333,7 +391,7 @@ class SelfAttention {
 
             // 2. scores = Q · K / √d, avec le masque du futur
             std::vector<float> scores(b * n * n, 0.0f);
-
+            #pragma omp parallel for schedule(static) 
             for (int batch = 0; batch < b; batch++) {
                 for (int i = 0; i < n * n; i++) {
                     int query = i / n;
@@ -357,7 +415,7 @@ class SelfAttention {
 
             // 4. mélange des Value pondéré par les pourcentages
             Y.assign(b * n * d, 0.0f);
-
+            #pragma omp parallel for schedule(static) 
             for (int batch = 0; batch < b; batch++) {
                 for (int i = 0; i < n * n; i++) {
                     int query = i / n;
@@ -382,7 +440,7 @@ class SelfAttention {
         ) {
             dV.assign(b * n * d, 0.f);
             dA.assign(b * n * n, 0.f);
-
+            #pragma omp parallel for schedule(static) 
             for (int batch = 0; batch < b; batch++) {
                 for (int i = 0; i < n; i++) {          // position qui pose la question
                     for (int j = 0; j < n; j++) {      // position regardée
@@ -413,7 +471,7 @@ class SelfAttention {
             int b, int n
         ) {
             dScores.assign(b * n * n, 0.f);
-
+             #pragma omp parallel for schedule(static) 
             for (int ligne = 0; ligne < b * n; ligne++) {
                 const float* a  = &attention[ligne * n];
                 const float* da = &dA[ligne * n];
@@ -439,7 +497,7 @@ class SelfAttention {
             dK.assign(b * n * d, 0.f);
 
             float sqrt_d = std::sqrt(static_cast<float>(d));
-
+             #pragma omp parallel for schedule(static) 
             for (int batch = 0; batch < b; batch++) {
                 for (int i = 0; i < n; i++) {
                     for (int j = 0; j < n; j++) {
@@ -1372,9 +1430,9 @@ int main () {
     // ===== 2. RÉGLAGES =====
     int V = itos.size();
     int B = 16;                                       // séquences par batch
-    int n = 32;                                       // lettres de contexte
-    int d = 64;                                       // taille des flèches (avant : 32)
-    int NB_BLOCS = 2;                                 // blocs empilés (avant : 1)
+    int n = 128;                                       // lettres de contexte
+    int d = 128;                                       // taille des flèches (avant : 32)
+    int NB_BLOCS = 4;                                 // blocs empilés (avant : 1)
     int H_MLP = 4 * d;                                // neurones du MLP de chaque bloc
     int STEPS = 30000;                                // d'abord un run court pour chronométrer
     float lr = 0.001f;
